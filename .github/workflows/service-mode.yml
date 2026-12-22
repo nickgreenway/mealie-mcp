@@ -1,0 +1,90 @@
+name: Apply service mode
+on:
+  push:
+    branches: [codex/mealie-runtime-7ulufu5v]
+    paths: [.github/workflows/service-mode.yml]
+permissions: {}
+concurrency:
+  group: deploy-callisto
+  cancel-in-progress: false
+jobs:
+  apply:
+    if: github.repository == 'nickgreenway/mealie-mcp' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
+    runs-on: [self-hosted, callisto]
+    timeout-minutes: 4
+    steps:
+      - name: Validate configuration, back up, apply and check health
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export PATH="/usr/local/bin:$PATH"
+          cd "$HOME/docker/mealie"
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile, time
+          from pathlib import Path
+
+          service = "mealie-mcp"
+          key = "MEALIE_MCP_MODE"
+          file = Path("docker-compose.override.yml")
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], stderr=subprocess.DEVNULL)
+          def config():
+              return json.loads(docker("compose","config","--format","json"))["services"][service]
+          def runtime():
+              cid = docker("compose","ps","-q",service).decode().strip()
+              return json.loads(docker("inspect",cid))[0]
+          def env(c):
+              return dict(item.split("=",1) for item in c["Config"]["Env"])
+          def check(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          check(file.is_file() and not file.is_symlink(), "Check override location")
+          old = file.read_bytes()
+          before = config()
+          current = runtime()
+          expected = before["environment"]
+          check(expected.get(key) == "safe" and env(current).get(key) == "safe", "Unexpected starting mode")
+          check(bool(expected.get("MCP_SECRET_PATH")) and all(env(current).get(k)==v for k,v in expected.items()),"Check auth or config drift")
+          image = current["Config"]["Image"]
+          check(json.loads(docker("image","inspect",image))[0]["Id"]==current["Image"],"Image drift")
+          pattern = rb"""(?m)^([ \t]*(?:-\s*)?MEALIE_MCP_MODE\s*[:=]\s*["']?)safe(["']?[ \t]*(?:#.*)?)$"""
+          new, count = re.subn(pattern,rb"\g<1>full\g<2>",old)
+          check(count == 1,"Expected one literal mode in override")
+          backup = Path(tempfile.mkdtemp(prefix=".mealie-mode-",dir=Path.home())) / file.name
+          backup.write_bytes(old)
+          check(backup.read_bytes()==old and file.read_bytes()==old, "Backup verification failed")
+          print("Configuration verified and backed up",flush=True)
+          def save(data):
+              with tempfile.NamedTemporaryFile(dir=file.parent,delete=False) as f:
+                  f.write(data)
+                  os.fchmod(f.fileno(),file.stat().st_mode & 0o777)
+              os.replace(f.name,file)
+          def apply():
+              docker("compose","up","-d","--no-build","--no-deps","--pull","never",service)
+              for _ in range(25):
+                  try:
+                      docker("compose","exec","-T",service,"python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)")
+                      return
+                  except subprocess.CalledProcessError:
+                      time.sleep(2)
+              raise SystemExit("Health check failed")
+          started = False
+          try:
+              save(new)
+              expected[key]="full"
+              check(config()==before, "Unexpected Compose diff")
+              started=True
+              apply()
+              updated=runtime()
+              check(updated["Image"]==current["Image"] and env(updated)==dict(env(current),MEALIE_MCP_MODE="full"),"Unexpected runtime diff")
+              print("Service mode applied and health verified")
+          except BaseException:
+              if file.read_bytes()==new:
+                  save(old)
+                  if started:
+                      apply()
+                  print("Previous configuration restored")
+              raise
+          PY
